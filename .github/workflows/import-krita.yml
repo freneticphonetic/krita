@@ -6,31 +6,97 @@ on:
       - '.github/workflows/import-krita.yml'
 permissions:
   contents: write
+concurrency:
+  group: krita-import
+  cancel-in-progress: false
 jobs:
   import:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Import upstream Git history
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
+      - name: Clone KDE upstream with progress
         run: |
           set -euo pipefail
-          git clone --mirror https://invent.kde.org/graphics/krita.git upstream.git
+          git clone --mirror --progress https://invent.kde.org/graphics/krita.git upstream.git
           cd upstream.git
           git remote add destination "https://github.com/${GITHUB_REPOSITORY}.git"
-          git config http.https://github.com/.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          upstream_head=$(git symbolic-ref HEAD)
-          git push destination 'refs/heads/*:refs/heads/upstream/*' 'refs/tags/*:refs/tags/*'
-          git worktree add --detach ../integration "$upstream_head"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git config http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
+          git config http.version HTTP/1.1
+          git count-objects -vH
+          git symbolic-ref HEAD
+      - name: Transfer primary history incrementally
+        run: |
+          set -euo pipefail
+          cd upstream.git
+          head=$(git symbolic-ref HEAD)
+          target="refs/heads/upstream/${head#refs/heads/}"
+          mapfile -t commits < <(git rev-list --first-parent --reverse "$head")
+          push_retry() {
+            for attempt in 1 2 3; do
+              if git push --progress destination "$1"; then return 0; fi
+              sleep $((attempt * 10))
+            done
+            return 1
+          }
+          existing=$(git ls-remote destination "$target" | cut -f1)
+          start=0
+          if [[ -n "$existing" ]]; then
+            for i in "${!commits[@]}"; do
+              if [[ "${commits[i]}" == "$existing" ]]; then start=$((i+1)); break; fi
+            done
+          fi
+          for ((i=start+999; i<${#commits[@]}; i+=1000)); do
+            echo "Transferring history checkpoint $((i+1))/${#commits[@]}"
+            push_retry "${commits[i]}:$target"
+          done
+          push_retry "$head:$target"
+          test "$(git ls-remote destination "$target" | cut -f1)" = "$(git rev-parse "$head")"
+      - name: Integrate upstream into main
+        run: |
+          set -euo pipefail
+          cd upstream.git
+          head=$(git symbolic-ref HEAD)
+          git worktree add --detach ../integration "$head"
           cd ../integration
-          git fetch destination main
+          git fetch --progress destination main
           git config user.name 'Krita import bot'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git merge --allow-unrelated-histories -s ours --no-edit FETCH_HEAD
           git checkout FETCH_HEAD -- .github/workflows/import-krita.yml
           git add .github/workflows/import-krita.yml
-          git commit -m 'Retain KDE import workflow' || git diff --cached --quiet
-          git push destination HEAD:refs/heads/main
-          git ls-remote destination refs/heads/main
+          if ! git diff --cached --quiet; then git commit -m 'Retain KDE import workflow'; fi
+          git push --progress destination HEAD:refs/heads/main
+          test "$(git ls-remote destination refs/heads/main | cut -f1)" = "$(git rev-parse HEAD)"
+      - name: Transfer remaining branches and tags
+        run: |
+          set -euo pipefail
+          cd upstream.git
+          failures=0
+          while IFS= read -r ref; do
+            case "$ref" in
+              refs/heads/*) target="refs/heads/upstream/${ref#refs/heads/}" ;;
+              refs/tags/*) target="$ref" ;;
+            esac
+            expected=$(git rev-parse "$ref")
+            actual=$(git ls-remote --refs destination "$target" | cut -f1)
+            if [[ "$actual" == "$expected" ]]; then continue; fi
+            echo "Transferring $ref"
+            ok=false
+            for attempt in 1 2 3; do
+              if git push --progress destination "$ref:$target"; then
+                actual=$(git ls-remote --refs destination "$target" | cut -f1)
+                if [[ "$actual" == "$expected" ]]; then ok=true; break; fi
+              fi
+              sleep $((attempt * 10))
+            done
+            if [[ "$ok" != true ]]; then
+              echo "::warning::Transfer failed for $ref"
+              failures=$((failures+1))
+            fi
+          done < <(git for-each-ref --format='%(refname)' refs/heads refs/tags)
+          echo "Failed refs: $failures"
+          test "$failures" -eq 0

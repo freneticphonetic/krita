@@ -1,0 +1,36 @@
+name: Import KDE Krita
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/import-krita.yml'
+permissions:
+  contents: write
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Import upstream Git history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --mirror https://invent.kde.org/graphics/krita.git upstream.git
+          cd upstream.git
+          git remote add destination "https://github.com/${GITHUB_REPOSITORY}.git"
+          git config http.https://github.com/.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          upstream_head=$(git symbolic-ref HEAD)
+          git push destination 'refs/heads/*:refs/heads/upstream/*' 'refs/tags/*:refs/tags/*'
+          git worktree add --detach ../integration "$upstream_head"
+          cd ../integration
+          git fetch destination main
+          git config user.name 'Krita import bot'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git merge --allow-unrelated-histories -s ours --no-edit FETCH_HEAD
+          git checkout FETCH_HEAD -- .github/workflows/import-krita.yml
+          git add .github/workflows/import-krita.yml
+          git commit -m 'Retain KDE import workflow' || git diff --cached --quiet
+          git push destination HEAD:refs/heads/main
+          git ls-remote destination refs/heads/main
